@@ -2766,16 +2766,17 @@ class TelethonAdapter(TelegramChatHistoryMixin, TelegramWidgetTransportMixin, Te
         if allowed_topics and source.thread_id and source.thread_id not in allowed_topics:
             return False
         chat_in_allowlist = not allowed_chats or source.chat_id in allowed_chats
-        # Explicit modes still require their configured trigger (or a direct
-        # reply to this bot); replies to other participants do not count.
-        if mode == "trigger":
+        # An explicit slash command is an invocation in its own right: a group's
+        # trigger/tag mode must not swallow /new, /models, etc. Authorization,
+        # blocked/chat/topic checks and allowgc gates still apply downstream.
+        if mode == "trigger" and not (legacy_command_trigger and chat_in_allowlist):
             if not ((chat_in_allowlist or self._guestbot_enabled()) and (
                     self._is_owner_user(getattr(source, "user_id", None), source=source)
                     or self._is_explicitly_allowed(source)
                     or self._is_allowgc_group_member(source))):
                 return False
             return name_trigger or word_trigger or await self._reply_to_own_message(event)
-        if mode == "tag":
+        if mode == "tag" and not (legacy_command_trigger and chat_in_allowlist):
             if not (chat_in_allowlist or self._guestbot_enabled()):
                 return False
             return mentioned or await self._reply_to_own_message(event)
@@ -5391,11 +5392,13 @@ class TelethonAdapter(TelegramChatHistoryMixin, TelegramWidgetTransportMixin, Te
                     self, query_id, chat_id, status_message_id,
                     "Hermes is not ready to process Guest Mode requests.",
                     inline_message_id=inline_message_id,
+                    peer=peer, reply_to_message_id=query_message_id,
                 )
                 return
             response = await run_guest_turn(
                 self, handler, event_obj, query_id=query_id, chat_id=chat_id,
                 status_message_id=status_message_id, inline_message_id=inline_message_id,
+                peer=peer, reply_to_message_id=query_message_id,
             )
             if hasattr(response, "text"):
                 response = response.text
@@ -5423,7 +5426,8 @@ class TelethonAdapter(TelegramChatHistoryMixin, TelegramWidgetTransportMixin, Te
                 response_text = "".join(kept).rstrip() + "\n\n[Response shortened for Telegram Guest Mode.]"
             await deliver_guest_answer(
                 self, query_id, chat_id, status_message_id, response_text,
-                inline_message_id=inline_message_id)
+                inline_message_id=inline_message_id,
+                peer=peer, reply_to_message_id=query_message_id)
         except Exception as exc:
             # ChannelPrivateError is expected guest-mode noise: the guest
             # turn's answer goes out via the guest result, so a normal-send
@@ -5441,6 +5445,7 @@ class TelethonAdapter(TelegramChatHistoryMixin, TelegramWidgetTransportMixin, Te
                     self, query_id, chat_id, status_message_id,
                     "GuestBot could not process this request. Please try again.",
                     inline_message_id=inline_message_id, label="failure result",
+                    peer=peer, reply_to_message_id=query_message_id,
                 )
             except Exception:
                 logger.warning("Could not return a Guest Mode failure result for query %s",

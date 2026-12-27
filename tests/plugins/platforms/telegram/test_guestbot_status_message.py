@@ -24,7 +24,7 @@ class _GuestClient:
     """Fake Telethon client: records raw requests, sent messages, and deletes."""
 
     def __init__(self, *, fail_edit=False, fail_status=False, fail_thinking_result=False,
-                 fail_inline_edit=False, users=None, channels=None):
+                 fail_inline_edit=False, fail_answer_result=False, users=None, channels=None):
         self.requests = []
         self.sent_messages = []
         self.deleted = []
@@ -32,6 +32,7 @@ class _GuestClient:
         self.fail_status = fail_status
         self.fail_thinking_result = fail_thinking_result
         self.fail_inline_edit = fail_inline_edit
+        self.fail_answer_result = fail_answer_result
         self.last_inline_id = None
         self._next_message_id = 900
         # Real entities the server returns for a fresh GetUsersRequest /
@@ -58,6 +59,8 @@ class _GuestClient:
             markdown = getattr(request.result.send_message.rich_message, "markdown", None)
             if self.fail_thinking_result and markdown == "Thinking…":
                 raise RuntimeError("guest result send down")
+            if self.fail_answer_result and markdown != "Thinking…":
+                raise RuntimeError("guest result query window expired")
             self.last_inline_id = SimpleNamespace(dc_id=1, id=4242, access_hash=99)
             return self.last_inline_id
         return SimpleNamespace()
@@ -143,6 +146,18 @@ async def test_guest_inline_edit_failure_falls_back_to_guest_result():
     assert client.sent_messages == []
     assert len(_inline_edit_requests(client)) == 1
     assert _guest_result_markdowns(client) == ["Thinking…", "Hello **guest**"]
+
+
+@pytest.mark.asyncio
+async def test_guest_answer_reaches_chat_when_inline_and_guest_result_both_expire():
+    """If the Thinking inline message can no longer be edited and the inline query
+    window has closed, the answer must still reach the guest as a regular status
+    message instead of leaving 'Thinking…' dangling forever."""
+    client = _GuestClient(fail_inline_edit=True, fail_answer_result=True)
+    adapter = _guest_adapter(client, AsyncMock(return_value="Hello **guest**"))
+    await adapter._on_guest_chat_query(_guest_update())
+
+    assert [m["text"] for m in client.sent_messages] == ["Hello **guest**"]
 
 
 @pytest.mark.asyncio

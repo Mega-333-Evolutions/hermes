@@ -272,6 +272,19 @@ async def test_trigger_word_triggers_on_word_boundary_case_insensitively(transpo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["trigger", "tag"])
+async def test_slash_commands_invoke_in_restricted_trigger_modes(transport, mode):
+    """A plain /new or /models is an explicit command, not conversational traffic:
+    a group's trigger/tag mode must not swallow it for admitted users."""
+    update_chat_settings(transport.home, "group", GROUP,
+                         {"trigger_mode": mode, "trigger_word": "xyz"})
+    source = _source()
+    for text in ("/new", "/models"):
+        event = _message(text, source)
+        assert await transport.adapter._group_triggered(event, source) is True
+
+
+@pytest.mark.asyncio
 async def test_trigger_tool_switches_invocation_both_ways(transport):
     """End to end, in the owner's words: the tool writes the word + mode,
     the real invocation path proves the new word invokes and the old mode
