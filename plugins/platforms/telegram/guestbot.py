@@ -397,7 +397,20 @@ async def _edit_guest_result(adapter: Any, inline_message_id: Any, text: str) ->
     try:
         from .mtproto_rich import edit_guest_result
 
-        await client(edit_guest_result(inline_message_id, text))
+        request = edit_guest_result(inline_message_id, text)
+        dc_id = getattr(inline_message_id, "dc_id", None)
+        session_dc = getattr(getattr(client, "session", None), "dc_id", None)
+        if dc_id is not None and session_dc is not None and dc_id != session_dc:
+            # Telegram requires editInlineBotMessage on the DC that owns the
+            # inline message; using the main sender raises MESSAGE_ID_INVALID
+            # and leaves the guest staring at "Thinking…" forever.
+            sender = await client._borrow_exported_sender(dc_id)
+            try:
+                await client._call(sender, request)
+            finally:
+                await client._return_exported_sender(sender)
+        else:
+            await client(request)
         return True
     except Exception as exc:
         logger.warning("GuestBot inline guest-result edit failed: %s: %s",
