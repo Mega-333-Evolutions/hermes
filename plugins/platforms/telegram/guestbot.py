@@ -256,25 +256,26 @@ async def _fresh_guest_peer(adapter: Any, client: Any, chat_id: Any, peer: Any) 
 
 
 async def _try_send_status(client: Any, input_peer: Any,
-                           reply_to_message_id: Any) -> Any:
-    """Send the status as a reply to the query message; a reply the server
-    rejects (guest context) falls back to a plain status — a status
+                           reply_to_message_id: Any, text: str = _GUEST_STATUS_TEXT) -> Any:
+    """Send the status (or a fallback answer) as a reply to the query message; a reply
+    the server rejects (guest context) falls back to a plain status — a status
     without a reply is still better than no status at all."""
     try:
-        return await client.send_message(input_peer, _GUEST_STATUS_TEXT,
+        return await client.send_message(input_peer, text,
                                          reply_to=reply_to_message_id)
     except Exception:
         logger.debug("GuestBot status: reply send failed; retrying without reply_to",
                      exc_info=True)
     try:
-        return await client.send_message(input_peer, _GUEST_STATUS_TEXT)
+        return await client.send_message(input_peer, text)
     except Exception:
         return None
 
 
 async def send_guest_status_message(adapter: Any, chat_id: Any, *,
                                     reply_to_message_id: Any,
-                                    peer: Any = None) -> Optional[str]:
+                                    peer: Any = None,
+                                    text: str = _GUEST_STATUS_TEXT) -> Optional[str]:
     """Send the guest status message as a reply to the guest's query message.
 
     Best-effort: returns the sent message id, or None when the peer cannot be
@@ -310,12 +311,12 @@ async def send_guest_status_message(adapter: Any, chat_id: Any, *,
             remember(chat_id, input_peer)
         except Exception:
             pass
-    sent = await _try_send_status(client, input_peer, reply_to_message_id)
+    sent = await _try_send_status(client, input_peer, reply_to_message_id, text)
     if sent is None and not resolved_fresh:
         # Zero/stale access hash: resolve the guest fresh and retry once.
         fresh = await _fresh_guest_peer(adapter, client, chat_id, peer)
         if fresh is not None:
-            sent = await _try_send_status(client, fresh, reply_to_message_id)
+            sent = await _try_send_status(client, fresh, reply_to_message_id, text)
     if sent is None:
         logger.warning("GuestBot status message: send failed for chat %s; "
                        "answer falls back to guest result", chat_id)
@@ -327,7 +328,9 @@ async def send_guest_status_message(adapter: Any, chat_id: Any, *,
 async def run_guest_turn(adapter: Any, handler: Any, event_obj: Any, *,
                          query_id: Any, chat_id: Any,
                          status_message_id: Optional[str],
-                         inline_message_id: Any = None) -> Any:
+                         inline_message_id: Any = None,
+                         peer: Any = None,
+                         reply_to_message_id: Any = None) -> Any:
     """Run a guest turn until the agent answers.
 
     The turn is given ``_GUEST_HANDLER_TIMEOUT_SECONDS`` before it is even
@@ -342,7 +345,8 @@ async def run_guest_turn(adapter: Any, handler: Any, event_obj: Any, *,
         if not done:
             await deliver_guest_answer(
                 adapter, query_id, chat_id, status_message_id,
-                "Still working on it…", inline_message_id=inline_message_id)
+                "Still working on it…", inline_message_id=inline_message_id,
+                peer=peer, reply_to_message_id=reply_to_message_id)
             return await turn_task
         return turn_task.result()
     finally:
@@ -372,11 +376,14 @@ async def send_guest_thinking(adapter: Any, query_id: Any, chat_id: Any, *,
 async def deliver_guest_answer(adapter: Any, query_id: Any, chat_id: Any,
                                status_message_id: Optional[str], text: str,
                                *, inline_message_id: Any = None,
+                               peer: Any = None,
+                               reply_to_message_id: Any = None,
                                label: str = "answer") -> bool:
     """Deliver a guest answer; warns (and returns False) when no channel took it."""
     delivered = await deliver_guest_response(
         adapter, query_id, chat_id, status_message_id, text,
-        inline_message_id=inline_message_id)
+        inline_message_id=inline_message_id, peer=peer,
+        reply_to_message_id=reply_to_message_id)
     if not delivered:
         logger.warning("GuestBot %s could not be delivered for query %s", label, query_id)
     return delivered
@@ -392,14 +399,17 @@ async def _edit_guest_result(adapter: Any, inline_message_id: Any, text: str) ->
 
         await client(edit_guest_result(inline_message_id, text))
         return True
-    except Exception:
-        logger.debug("GuestBot inline guest-result edit failed", exc_info=True)
+    except Exception as exc:
+        logger.warning("GuestBot inline guest-result edit failed: %s: %s",
+                       type(exc).__name__, str(exc)[:200], exc_info=True)
         return False
 
 
 async def deliver_guest_response(adapter: Any, query_id: Any, chat_id: Any,
                                  status_message_id: Optional[str], text: str,
-                                 *, inline_message_id: Any = None) -> bool:
+                                 *, inline_message_id: Any = None,
+                                 peer: Any = None,
+                                 reply_to_message_id: Any = None) -> bool:
     """Deliver a guest answer; True when the guest got it, False when nothing worked.
 
     The Thinking message is the guest result, so the answer first edits
@@ -424,4 +434,14 @@ async def deliver_guest_response(adapter: Any, query_id: Any, chat_id: Any,
     except Exception:
         logger.debug("GuestBot guest-result delivery failed for query %s", query_id,
                      exc_info=True)
-        return False
+    # The inline query window closes while a slow turn retries a rate-limited
+    # model, so neither the inline edit nor a fresh guest result can replace
+    # "Thinking…". A regular status message is the last channel that still
+    # reaches the guest — without it the Thinking message stays forever.
+    if peer is not None and reply_to_message_id is not None:
+        sent_id = await send_guest_status_message(
+            adapter, chat_id, reply_to_message_id=reply_to_message_id,
+            peer=peer, text=text)
+        if sent_id is not None:
+            return True
+    return False
