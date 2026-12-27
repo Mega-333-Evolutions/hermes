@@ -24,10 +24,16 @@ class _GuestClient:
     """Fake Telethon client: records raw requests, sent messages, and deletes."""
 
     def __init__(self, *, fail_edit=False, fail_status=False, fail_thinking_result=False,
-                 fail_inline_edit=False, fail_answer_result=False, users=None, channels=None):
+                 fail_inline_edit=False, fail_answer_result=False,
+                 inline_dc_id=1, session_dc_id=1, users=None, channels=None):
         self.requests = []
         self.sent_messages = []
         self.deleted = []
+        self.inline_dc_id = inline_dc_id
+        self.session_dc_id = session_dc_id
+        self.borrowed_dcs = []
+        self.exported_calls = []
+        self.returned_senders = []
         self.fail_edit = fail_edit
         self.fail_status = fail_status
         self.fail_thinking_result = fail_thinking_result
@@ -61,9 +67,24 @@ class _GuestClient:
                 raise RuntimeError("guest result send down")
             if self.fail_answer_result and markdown != "Thinking…":
                 raise RuntimeError("guest result query window expired")
-            self.last_inline_id = SimpleNamespace(dc_id=1, id=4242, access_hash=99)
+            self.last_inline_id = SimpleNamespace(dc_id=self.inline_dc_id, id=4242, access_hash=99)
             return self.last_inline_id
         return SimpleNamespace()
+
+    @property
+    def session(self):
+        return SimpleNamespace(dc_id=self.session_dc_id)
+
+    async def _borrow_exported_sender(self, dc_id):
+        self.borrowed_dcs.append(dc_id)
+        return f"sender-dc-{dc_id}"
+
+    async def _return_exported_sender(self, sender):
+        self.returned_senders.append(sender)
+
+    async def _call(self, sender, request):
+        self.exported_calls.append((sender, type(request).__name__))
+        return await self(request)
 
     async def send_message(self, peer, text, *, reply_to=None):
         if self.fail_status:
@@ -146,6 +167,22 @@ async def test_guest_inline_edit_failure_falls_back_to_guest_result():
     assert client.sent_messages == []
     assert len(_inline_edit_requests(client)) == 1
     assert _guest_result_markdowns(client) == ["Thinking…", "Hello **guest**"]
+
+
+@pytest.mark.asyncio
+async def test_guest_inline_edit_uses_the_inline_messages_datacenter():
+    """Telegram rejects EditInlineBotMessageRequest with MESSAGE_ID_INVALID unless it
+    is sent to the DC encoded in the inline message id (Telethon's own edit_message
+    borrows an exported sender for this). Otherwise 'Thinking…' stays forever."""
+    client = _GuestClient(inline_dc_id=2, session_dc_id=1)
+    adapter = _guest_adapter(client, AsyncMock(return_value="Hello **guest**"))
+    await adapter._on_guest_chat_query(_guest_update())
+
+    assert client.borrowed_dcs == [2]
+    assert client.exported_calls == [("sender-dc-2", "EditInlineBotMessageRequest")]
+    assert client.returned_senders == ["sender-dc-2"]
+    assert client.sent_messages == []
+    assert _inline_edit_requests(client)[0].rich_message.markdown == "Hello **guest**"
 
 
 @pytest.mark.asyncio
